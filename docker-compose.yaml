@@ -21,7 +21,7 @@ x-airflow-common: &airflow-common
     DEFAULT_MODEL: ${DEFAULT_MODEL:-gpt-4o-mini}
     MAX_TOKENS: ${MAX_TOKENS:-4000}
     # arXiv Configuration
-    ARXIV_MAX_RESULTS: ${ARXIV_MAX_RESULTS:-10}
+    ARXIV_MAX_RESULTS: ${ARXIV_MAX_RESULTS:-3}
     ARXIV_CATEGORIES: ${ARXIV_CATEGORIES:-cs.AI,cs.CL,cs.LG}
     # Processing Configuration
     BATCH_SIZE: ${BATCH_SIZE:-5}
@@ -200,6 +200,18 @@ services:
       retries: 50
       start_period: 30s
     restart: always
+
+  frontend-fastapi:
+    build:
+      context: ./frontend-api
+    environment:
+      ARTICLES_DIR: /app/articles
+    volumes:
+      - ${PWD}/frontend-api:/app
+      - ${PWD}/data/output/articles:/app/articles:ro
+    ports:
+      - "8081:8000"
+    restart: unless-stopped
 
 volumes:
   postgres-db-volume:

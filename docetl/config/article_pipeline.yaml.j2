@@ -1,15 +1,34 @@
+# Zara Article Pipeline — context-safe and cost-bounded
+# Rendered by Airflow (Jinja2) at runtime
+
 default_model: [[ default_model ]]
+
 parsing_tools:
   - name: extract_pdf_text
     function_code: |
       from typing import Dict, List
+      import unicodedata
       def extract_pdf_text(item: Dict) -> List[Dict]:
           import fitz
           texts = []
-          with fitz.open(item["pdf_path"]) as doc:
-              for p in doc:
-                  texts.append(p.get_text())
-          return [{"full_text": "\n".join(texts)}]
+          try:
+              with fitz.open(item["pdf_path"]) as doc:
+                  for page_num, page in enumerate(doc):
+                      try:
+                          text = page.get_text("text", flags=fitz.TEXTFLAGS_TEXT)
+                          if not text.strip():
+                              blocks = page.get_text("blocks")
+                              text = " ".join([block[4] for block in blocks if len(block) > 4])
+                          if text.strip():
+                              text = unicodedata.normalize('NFKC', text)
+                              text = text.replace('\ufffd', '[SYMBOL]').replace('<?>', '[FORMULA]')
+                              texts.append(text)
+                      except UnicodeDecodeError:
+                          texts.append(f"[PAGE_{page_num+1}_EXTRACTION_ERROR]")
+              full_text = "\n".join(texts)
+              return [{"full_text": full_text, "pdf_path": item["pdf_path"], "page_count": len(texts)}]
+          except Exception as e:
+              return [{"full_text": f"PDF extraction failed: {str(e)}", "pdf_path": item["pdf_path"], "page_count": 0}]
 
 datasets:
   arxiv_papers:
@@ -20,17 +39,134 @@ datasets:
       - function: extract_pdf_text
 
 operations:
-  - name: extract_paper_content
+  # 1) Token-safe splitting (small overlap)
+  - name: chunk_papers
+    type: split
+    split_key: full_text
+    method: token_count
+    method_kwargs:
+      num_tokens: 2000       # smaller chunks prevent massive inputs
+      chunk_overlap: 150
+      model: [[ default_model ]]
+    preserve_metadata: true
+
+  # 2) Compress chunk -> tight bullets (used everywhere downstream)
+  - name: compress_chunk
     type: map
+    optimize: false
+    model: [[ default_model ]]
+    litellm_completion_kwargs:
+      max_tokens: 900        # increased to prevent truncation
+      temperature: 0.1
+      top_p: 0.9
+      num_retries: 3
+      timeout: 90
     prompt: |
-      Extract structured information from the paper text:
+      You are compressing one chunk of a scientific paper for later synthesis.
+      Keep output concise to reduce tokens. Use only facts present in the chunk.
 
-      {{ input.full_text }}
+      CHUNK:
+      {{ input.full_text_chunk }}
+      PDF PATH: {{ input.pdf_path }}
 
-      Return JSON with fields:
-      title, authors, abstract_summary (2-3 sentences),
-      research_question, methodology, key_findings,
-      significance, limitations, arxiv_id (if known).
+      Produce JSON with fields below. Each string ≤ 300 characters.
+      - section_type
+      - research_elements
+      - methodology
+      - key_findings
+      - quantitative_data
+      - technical_details
+      - significance
+      - limitations
+      - bullets (5-7 bullet points; each ≤ 100 chars)
+      - chunk_confidence ∈ [0,1]
+      - pdf_path (copy exactly from input)
+    output:
+      schema:
+        section_type: string
+        research_elements: string
+        methodology: string
+        key_findings: string
+        quantitative_data: string
+        technical_details: string
+        significance: string
+        limitations: string
+        bullets: list[string]
+        chunk_confidence: float
+        pdf_path: string
+    validate:
+      - output["chunk_confidence"] >= 0.4
+      - output["pdf_path"] is not None
+    num_retries_on_validate_failure: 2
+
+  # 3) Reduce using ONLY compressed bullets (never raw chunks)
+  - name: synthesize_full_paper
+    type: reduce
+    optimize: false
+    reduce_key: pdf_path
+    model: gpt-4o
+    associative: false
+    fold_batch_size: 2
+    litellm_completion_kwargs:
+      max_tokens: 1400       # bounded synthesis size
+      temperature: 0.1
+      top_p: 0.9
+      num_retries: 3
+      timeout: 150
+    prompt: |
+      Build a unified, accurate summary from compressed bullets of a single paper.
+      Consider only the provided bullets and fields. Do not invent content.
+
+      {% raw %}
+      {% for c in inputs %}
+      === CHUNK {{ loop.index }} ({{ c.section_type or "unknown" }}) ===
+      Bullets:
+      {% for b in c.bullets %}- {{ b }}{% endfor %}
+      Methods: {{ c.methodology }}
+      Findings: {{ c.key_findings }}
+      Data: {{ c.quantitative_data }}
+      Tech: {{ c.technical_details }}
+      Sig: {{ c.significance }}
+      Lim: {{ c.limitations }}
+      {% endfor %}
+      {% endraw %}
+
+      Requirements:
+      - Merge unique info, avoid duplication.
+      - Preserve equations, numbers, and caveats.
+      - Note disagreements explicitly.
+
+      Output the schema exactly.
+    fold_prompt: |
+      Update the current summary using ONLY the new compressed bullets and fields below.
+      Keep all prior correct details; append new ones concisely.
+
+      CURRENT SUMMARY:
+      Title: {% raw %}{{ output.title }}{% endraw %}
+      Abstract: {% raw %}{{ output.abstract_summary }}{% endraw %}
+      Research: {% raw %}{{ output.research_question }}{% endraw %}
+      Methods: {% raw %}{{ output.methodology }}{% endraw %}
+      Findings: {% raw %}{{ output.key_findings }}{% endraw %}
+      Results: {% raw %}{{ output.quantitative_results }}{% endraw %}
+      Technical: {% raw %}{{ output.technical_innovation }}{% endraw %}
+      Significance: {% raw %}{{ output.significance }}{% endraw %}
+      Limitations: {% raw %}{{ output.limitations }}{% endraw %}
+
+      NEW COMPRESSED INPUTS:
+      {% raw %}
+      {% for c in inputs %}
+      - Bullets: {{ ", ".join(c.bullets) }}
+      - Methods: {{ c.methodology }}
+      - Findings: {{ c.key_findings }}
+      - Data: {{ c.quantitative_data }}
+      - Tech: {{ c.technical_details }}
+      - Sig: {{ c.significance }}
+      - Lim: {{ c.limitations }}
+      {% endfor %}
+      {% endraw %}
+
+      Apply minimal edits required to integrate new facts.
+
     output:
       schema:
         title: string
@@ -39,60 +175,184 @@ operations:
         research_question: string
         methodology: string
         key_findings: string
+        technical_innovation: string
+        quantitative_results: string
         significance: string
         limitations: string
+        synthesis_confidence: float
         arxiv_id: string
+        research_categories: list[string]
     validate:
-      - bool(output["title"])
-      - bool(output["abstract_summary"])
-      - len(output["abstract_summary"].split()) >= 25
-    num_retries_on_validate_failure: 2
+      - bool(output["abstract_summary"]) and len(output["abstract_summary"].split()) >= 20
+      - bool(output["key_findings"]) and len(output["key_findings"]) > 30
+      - output["synthesis_confidence"] >= 0.6
+    num_retries_on_validate_failure: 3
+    gleaning:
+      num_rounds: 1
+      validation_prompt: |
+        Check completeness, consistency with bullets, numeric accuracy, and clarity.
+        Return short, concrete fixes only if needed.
 
-  - name: generate_news_article
+  # 4) Resolve near-duplicates with minimal fields
+  - name: resolve_similar_papers
+    type: resolve
+    optimize: false
+    blocking_keys: [research_question]
+    blocking_threshold: 0.65
+    comparison_model: [[ default_model ]]
+    comparison_prompt: |
+      Decide if two entries are the same work based on research question, methods, and key findings.
+      Respond True if they should be merged.
+      P1: {{ input1.research_question }} | {{ input1.methodology }} | {{ input1.key_findings }}
+      P2: {{ input2.research_question }} | {{ input2.methodology }} | {{ input2.key_findings }}
+    resolution_model: [[ default_model ]]
+    resolution_prompt: |
+      Merge while preserving all quantitative and technical details. Remove duplicates concisely.
+      {% raw %}
+      {% for p in inputs %}
+      - {{ p.title }} | {{ p.key_findings }} | {{ p.quantitative_results }}
+      {% endfor %}
+      {% endraw %}
+    output:
+      schema:
+        title: string
+        authors: list[string]
+        abstract_summary: string
+        research_question: string
+        methodology: string
+        key_findings: string
+        technical_innovation: string
+        quantitative_results: string
+        significance: string
+        limitations: string
+
+  # 5) Generate engaging article with hard caps
+  - name: generate_engaging_article
     type: map
-    optimize: true
+    optimize: false
+    model: [[ default_model ]]
+    litellm_completion_kwargs:
+      max_tokens: 2000       # increased to ensure complete JSON response
+      temperature: 0.3
+      top_p: 0.9
+      num_retries: 2
+      timeout: 180
     prompt: |
-      Using the structured summary below, write a public-facing article.
+      Write a public-facing article from the structured summary below.
+      HARD LIMIT: 800–1100 words. Do NOT exceed 1100 words.
 
+      SUMMARY INPUT:
       Title: {{ input.title }}
       Authors: {{ input.authors }}
-      Summary: {{ input.abstract_summary }}
-      Methods: {{ input.methodology }}
-      Findings: {{ input.key_findings }}
+      Research Question: {{ input.research_question }}
+      Methodology: {{ input.methodology }}
+      Key Findings: {{ input.key_findings }}
+      Technical Innovation: {{ input.technical_innovation }}
+      Quantitative Results: {{ input.quantitative_results }}
       Significance: {{ input.significance }}
       Limitations: {{ input.limitations }}
 
-      Requirements:
-      - Headline < 60 chars
-      - Dek < 150 chars
-      - 700-900 words, accessible
-      - 2-3 pull quotes
-      - "What This Means" section
-      - Meta description < 160 chars
-      - Topic tags
+      Structure:
+      1) Headline (35–55 chars)
+      2) Subtitle (100–140 chars)
+      3) Lead (60–80 words)
+      4) Technical Context (170–210 words)
+      5) Approach (180–230 words)
+      6) Discovery (200–260 words)
+      7) Impact (140–190 words)
+      8) Future Outlook (90–140 words)
 
-      Return fields per schema.
+      Rules:
+      - Preserve equations, symbols, and exact numbers.
+      - No invented details beyond provided summary.
+      - 3–4 pull quotes; 5–7 key takeaways.
+      - Include SEO metadata: meta description (140–160 chars), 6–8 tags, slug, social teaser (≤270 chars).
     output:
       schema:
         headline: string
         subtitle: string
-        article_body: string
+        lead_paragraph: string
+        technical_context: string
+        approach_section: string
+        discovery_section: string
+        impact_analysis: string
+        future_outlook: string
         pull_quotes: list[string]
-        meta_description: string
+        what_this_means_box: string
         key_takeaways: list[string]
+        meta_description: string
         topic_tags: list[string]
+        url_slug: string
+        social_teaser: string
         word_count: integer
+        reading_time_minutes: integer
+        technical_complexity: string
+        accessibility_score: float
+        original_title: string
+        authors: list[string]
+        arxiv_id: string
+        research_categories: list[string]
     validate:
-      - 700 <= output["word_count"] <= 1000
-      - len(output["headline"]) > 0 and len(output["headline"]) <= 60
-      - len(output["pull_quotes"]) >= 2
+      - 800 <= output["word_count"] <= 1100
+      - 35 <= len(output["headline"]) <= 55
+      - 100 <= len(output["subtitle"]) <= 140
+      - len(output["pull_quotes"]) >= 3
+      - len(output["key_takeaways"]) >= 5
+      - output["accessibility_score"] >= 0.7
     num_retries_on_validate_failure: 2
+    gleaning:
+      num_rounds: 1
+      validation_prompt: |
+        Judge accuracy, accessibility, engagement, completeness, and flow.
+        Return concrete edits only if necessary.
+
+  # 6) Final quality assessment (cheap and bounded)
+  - name: assess_final_quality
+    type: map
+    model: gpt-4o-mini
+    litellm_completion_kwargs:
+      max_tokens: 1000
+      temperature: 0.1
+      num_retries: 2
+      timeout: 60
+    prompt: |
+      Assess for publication readiness. Provide scores and a recommendation.
+      Headline: {{ input.headline }}
+      Subtitle: {{ input.subtitle }}
+      Word Count: {{ input.word_count }}
+      Preview:
+      {{ input.lead_paragraph }}
+      {{ input.technical_context }}...
+      {{ input.discovery_section }}...
+    output:
+      schema:
+        scientific_accuracy: float
+        accessibility_clarity: float
+        content_quality: float
+        practical_value: float
+        overall_score: float
+        key_strengths: list[string]
+        improvement_areas: list[string]
+        technical_issues: list[string]
+        readability_issues: list[string]
+        ready_status: string
+        required_changes: list[string]
+        estimated_appeal: string
+        target_audience_fit: string
+        assessment_timestamp: string
+        confidence_level: float
 
 pipeline:
   steps:
-    - name: article_generation
+    - name: enhanced_article_generation
       input: arxiv_papers
-      operations: [extract_paper_content, generate_news_article]
+      operations:
+        - chunk_papers
+        - compress_chunk
+        - synthesize_full_paper
+        - resolve_similar_papers
+        - generate_engaging_article
+        - assess_final_quality
   output:
     type: file
     path: [[ output_json ]]
